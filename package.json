@@ -1,0 +1,29 @@
+{
+  "name": "@replay-db/replaydb-api",
+  "version": "0.1.0",
+  "description": "TypeScript-gRPC-Client für replaydb, generiert aus replaydb.proto (ts-proto + @grpc/grpc-js)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "dist/replaydb.js",
+  "types": "dist/replaydb.d.ts",
+  "files": [
+    "dist",
+    "proto"
+  ],
+  "scripts": {
+    "generate": "bash scripts/generate.sh",
+    "build": "tsc",
+    "prepare": "npm run build"
+  },
+  "dependencies": {
+    "@bufbuild/protobuf": "^2.9.0",
+    "@grpc/grpc-js": "^1.13.1"
+  },
+  "devDependencies": {
+    "ts-proto": "^2.25.0",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
