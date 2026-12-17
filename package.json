@@ -11,7 +11,6 @@
     "proto"
   ],
   "scripts": {
-    "generate": "bash scripts/generate.sh",
     "build": "tsc",
     "prepare": "npm run build"
   },
