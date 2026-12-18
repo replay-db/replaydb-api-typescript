@@ -84,7 +84,7 @@ export enum ReadDirection {
    * ReadAll die Seqs <= from_seq absteigend. from = 0 heißt hier „ab Head“
    * (letzte Version bzw. last_global_seq). Paging rückwärts: nächste Seite
    * mit from = kleinste gelieferte Position − 1; Ende bei leerer Seite
-   * bzw. kleinster vorhandener Position (Retention/Truncation beachten).
+   * bzw. beim Erreichen der Position 1 (strikt append-only, ohne Lücken).
    */
   BACKWARDS = 1,
   UNRECOGNIZED = -1,
@@ -288,19 +288,15 @@ export function deliveryModeToJSON(object: DeliveryMode): string {
 }
 
 /**
- * Durability-Level (DESIGN.md 3): globaler Default, per Stream über Metadaten
- * übersteuerbar.
+ * Durability-Level (DESIGN.md 3): seit Log-Manifest v2 gibt es NUR noch
+ * ALWAYS — der Server fsync't vor jedem Manifest-Update und vor dem Ack,
+ * das Manifest ist die Commit-Grenze. Die früheren Levels PERIODIC/NEVER
+ * sind entfernt; Nummern und Namen bleiben reserviert, damit alte Clients
+ * sauber ablehnbar bleiben (serverseitige Konversion → InvalidArgument).
  */
 export enum FsyncLevel {
-  /** ALWAYS - fsync vor Ack — acked = durable. */
+  /** ALWAYS - fsync vor Manifest-Update und Ack — acked = committet. */
   ALWAYS = 0,
-  /** PERIODIC - fsync alle fsync_periodic_ms Millisekunden. */
-  PERIODIC = 1,
-  /**
-   * NEVER - Nur OS-Page-Cache: überlebt Prozess-Crash (`kill -9`), nicht
-   * Kernel-Panik/Stromausfall.
-   */
-  NEVER = 2,
   UNRECOGNIZED = -1,
 }
 
@@ -309,12 +305,6 @@ export function fsyncLevelFromJSON(object: any): FsyncLevel {
     case 0:
     case "ALWAYS":
       return FsyncLevel.ALWAYS;
-    case 1:
-    case "PERIODIC":
-      return FsyncLevel.PERIODIC;
-    case 2:
-    case "NEVER":
-      return FsyncLevel.NEVER;
     case -1:
     case "UNRECOGNIZED":
     default:
@@ -326,10 +316,6 @@ export function fsyncLevelToJSON(object: FsyncLevel): string {
   switch (object) {
     case FsyncLevel.ALWAYS:
       return "ALWAYS";
-    case FsyncLevel.PERIODIC:
-      return "PERIODIC";
-    case FsyncLevel.NEVER:
-      return "NEVER";
     case FsyncLevel.UNRECOGNIZED:
     default:
       return "UNRECOGNIZED";
@@ -353,10 +339,8 @@ export enum ProjectionStatus {
   STOPPED = 1,
   /**
    * FAILED - Fehlgeschlagen: der letzte Schritt endete mit Handler-Fehler, Trap
-   * oder Limit-Verstoß (Fehlertext in ProjectionInfo.error), oder die
-   * Start-/Checkpoint-Position liegt unter der frühesten verfügbaren
-   * Position (Retention → PositionExpiredDetail). Kein Auto-Retry in v1:
-   * StartProjection resumt ab Checkpoint, ResetProjection baut neu.
+   * oder Limit-Verstoß (Fehlertext in ProjectionInfo.error). Kein Auto-Retry
+   * in v1: StartProjection resumt ab Checkpoint, ResetProjection baut neu.
    */
   FAILED = 2,
   UNRECOGNIZED = -1,
@@ -460,7 +444,11 @@ export interface RecordedEvent_MetadataEntry {
   value: Uint8Array;
 }
 
-/** Antwort auf Append: der Batch wurde committet. */
+/**
+ * Antwort auf Append: der Batch wurde committet — die Daten sind gefsync't,
+ * das Log-Manifest (v2) auf den neuen Stand gezogen (Commit-Grenze) und
+ * erst danach wird geackt.
+ */
 export interface AppendResponse {
   /** Alle Events des Batches in global_seq-Ordnung. */
   events: RecordedEvent[];
@@ -773,10 +761,7 @@ export interface CheckpointConfirmed {
 export interface Terminated {
   /** Menschenlesbare Kurzbeschreibung. */
   reason: string;
-  /**
-   * Maschinell auswertbarer Grund, z. B. PositionExpired: Checkpoint vor
-   * frühester verfügbarer Position (Retention) — keine stillen Datenlücken.
-   */
+  /** Maschinell auswertbarer Grund als ErrorDetail. */
   detail: ErrorDetail | undefined;
 }
 
@@ -811,16 +796,6 @@ export interface WrongExpectedVersionDetail {
    * existiert).
    */
   actualVersion: number;
-}
-
-/**
- * Rich-Error-Detail zu POSITION_EXPIRED (Statuscode OutOfRange): die
- * angefragte Position liegt vor der frühesten verfügbaren Position —
- * Retention hat den Log-Kopf abgeschnitten.
- */
-export interface PositionExpiredDetail {
-  /** Früheste noch verfügbare global_seq. */
-  earliestAvailable: number;
 }
 
 /**
@@ -910,7 +885,6 @@ export interface BackupErrorDetail {
  */
 export interface ErrorDetail {
   wrongExpectedVersion?: WrongExpectedVersionDetail | undefined;
-  positionExpired?: PositionExpiredDetail | undefined;
   uniqueViolation?: UniqueViolationDetail | undefined;
   projectionStatus?: ProjectionStatusDetail | undefined;
   authError?: AuthErrorDetail | undefined;
@@ -924,44 +898,23 @@ export interface GetStreamInfoRequest {
 
 /**
  * Per-Stream-Metadaten (Persistenz via LSM-Familie `meta-`, DESIGN.md 7.4).
- * Ungesetzte optionale Felder (proto3-Feldpräsenz) = keine Vorgabe; der
- * Server löst gegen die globalen Defaults auf.
+ * Streams sind strikt append-only; Metadaten steuern ausschließlich
+ * Durability, CloudEvents-Validierung und Unique-Constraints.
  */
 export interface StreamMetadata {
   /**
-   * Durability-Level des Streams (DESIGN.md 3); ALWAYS (=0) ist der
-   * proto3-Default.
+   * Durability-Level des Streams (DESIGN.md 3): zwingend ALWAYS — der
+   * Server fsync't die Daten vor JEDEM Manifest-Update und vor dem Ack;
+   * das Log-Manifest (Format v2) ist die Commit-Grenze. ALWAYS (=0) ist
+   * der proto3-Default; Legacy-Werte (1/2, siehe Reservierungen am
+   * FsyncLevel) lehnt die serverseitige Konversion mit InvalidArgument ab.
    */
   fsync: FsyncLevel;
-  /**
-   * Nur für fsync = PERIODIC: fsync-Intervall in Millisekunden; niemals
-   * Teile eines Batches.
-   */
-  fsyncPeriodicMs: number;
   /**
    * Strikte CloudEvents-Validierung: Append fails, wenn `id`, `source`,
    * `specversion` oder `type` fehlen (DESIGN.md 6.4).
    */
   ceStrict: boolean;
-  /** Retention: max. Anzahl Events pro Stream (Wirken ab M2, Format ab jetzt). */
-  maxCount?:
-    | number
-    | undefined;
-  /** Retention: max. Alter der Events in Millisekunden. */
-  maxAgeMs?:
-    | number
-    | undefined;
-  /**
-   * Truncation-Wasserzeichen (T6.9): alle stream_versionen < truncate_before
-   * gelten als trunciert — Reads clampen auf die früheste verfügbare
-   * Version (leer, wenn alles trunciert). Ungesetzt/0 = keine Truncation.
-   * Versionen werden nie neu vergeben: Head-Map und Expected-Version sind
-   * unberührt. max_count/max_age materialisiert der Scavenging-Lauf (T6.10)
-   * hierher.
-   */
-  truncateBefore?:
-    | number
-    | undefined;
   /**
    * Unique-Constraints (M3.6.2, A2/A7): Metadaten-Keys, deren Werte ein
    * Stream exklusiv claimt (Claims-Modell). Leer = keine Constraints.
@@ -986,15 +939,7 @@ export interface StreamInfo {
   /** Letzte globale Sequenz im Stream (0, wenn nicht existent). */
   lastGlobalSeq: number;
   /** Aktuelle Metadaten des Streams. */
-  metadata:
-    | StreamMetadata
-    | undefined;
-  /**
-   * Früheste VERFÜGBARE Version (T6.9): 0 = Stream existiert nicht; sonst
-   * die früheste nicht-truncierte Version (mind. 1; kann > last_version
-   * sein, wenn alles trunciert ist — dann liefern Reads leer).
-   */
-  firstAvailableVersion: number;
+  metadata: StreamMetadata | undefined;
 }
 
 export interface SetStreamMetadataRequest {
@@ -1050,21 +995,14 @@ export interface UpdateSubscriptionRequest {
 
 export interface DeleteSubscriptionRequest {
   name: string;
-  /**
-   * true: die Dead-Letter-Queue ($dead-<name>) ebenfalls löschen
-   * (per Truncation-Wasserzeichen, T6.9 — physikalisch räumt Scavenging).
-   */
-  deleteDlq: boolean;
 }
 
 export interface DeleteSubscriptionResponse {
   /**
    * Subscription-State gelöscht (false, wenn es sie nicht gab — kein
-   * Fehler, idempotent).
+   * Fehler, idempotent). DLQ-Streams bleiben unverändert append-only.
    */
   deleted: boolean;
-  /** true, wenn delete_dlq gesetzt war und eine DLQ existierte. */
-  dlqDeleted: boolean;
 }
 
 export interface GetSubscriptionInfoRequest {
@@ -1191,10 +1129,9 @@ export interface CreateProjectionRequest {
     | SubscriptionFilter
     | undefined;
   /**
-   * Startposition: 0 = ab earliest_global_seq; sonst Catch-up ab
-   * global_seq >= start_seq. Liegt die Startposition unter der frühesten
-   * verfügbaren Position (Retention) → FAILED mit PositionExpiredDetail
-   * (M3.6.6).
+   * Startposition: 0 = ab Position 1; sonst Catch-up ab
+   * global_seq >= start_seq. Das strikt append-only Log bleibt ab Position 1
+   * vollständig lesbar.
    */
   startSeq: number;
   /** Ausführungs-Limits; None/Felder 0 = Server-Defaults. */
@@ -1258,9 +1195,7 @@ export interface ResetProjectionRequest {
   name: string;
   /**
    * Neuer Checkpoint (auch frühere Position): alle Events <= to_seq
-   * gelten als angewendet. 0 = voller Rebuild (Resume ab Position 1 —
-   * liegt diese unter der frühesten verfügbaren Position → FAILED mit
-   * PositionExpiredDetail).
+   * gelten als angewendet. 0 = voller Rebuild ab Position 1.
    */
   toSeq: number;
 }
@@ -1419,8 +1354,9 @@ export interface WaitForProjectionResponse {
 /**
  * Setzt den einzigen Snapshot eines Streams (überschreibt einen
  * bestehenden). Client-supplied, opake Bytes (A8) — die DB kennt keine
- * Aggregat-Schemas. DURABLE bei Ack: synchroner Flush + fsync (M3.6.3,
- * bewusst anders als Subscription-Checkpoints).
+ * Aggregat-Schemas. DURABLE bei Ack: synchroner LSM-Flush + fsync
+ * (M3.6.3, bewusst anders als Subscription-Checkpoints) — Snapshots
+ * sind System-State in der LSM und laufen nicht über das Log-Manifest.
  */
 export interface SetSnapshotRequest {
   /** Ziel-Stream (unbekannt → NotFound). */
@@ -1454,8 +1390,7 @@ export interface GetSnapshotRequest {
 /**
  * Snapshot eines Streams; found = false, wenn keiner existiert (kein
  * Fehler). Basis des SDK-Replay-Helfers: Snapshot laden + ReadStream ab
- * version + 1; Lücke erkannt (first_available_version > version + 1) →
- * Snapshot unbrauchbar → Replay von vorn (M3.6.3).
+ * version + 1. Streams sind strikt append-only und bleiben lückenlos lesbar.
  */
 export interface SnapshotInfo {
   /** Stream-Name. */
@@ -1466,12 +1401,6 @@ export interface SnapshotInfo {
   version: number;
   /** Opake Snapshot-Bytes (leer, wenn found = false). */
   payload: Uint8Array;
-  /**
-   * Früheste VERFÜGBARE stream_version (Truncation/Retention, T6.9 —
-   * gleiche Semantik wie StreamInfo.first_available_version; 0 = Stream
-   * existiert nicht).
-   */
-  firstAvailableVersion: number;
 }
 
 export interface DeleteSnapshotRequest {
@@ -1501,8 +1430,6 @@ export interface ServerStatsRequest {
 export interface ServerStatsResponse {
   /** Letzte global_seq des Logs (0 = leer). */
   lastGlobalSeq: number;
-  /** Früheste VERFÜGBARE global_seq (Retention/Scavenging, T6.8/T6.10). */
-  earliestGlobalSeq: number;
   /**
    * Index-High-Water: letzte vom Indexer verarbeitete Position
    * (LSM-MANIFEST, T3.3).
@@ -1604,7 +1531,7 @@ export interface BackupMessage {
  */
 export interface BackupHeader {
   /**
-   * Format-Version des Backup-Stroms; aktuell 1. Erweiterungspunkt für
+   * Format-Version des Backup-Stroms; aktuell 3. Erweiterungspunkt für
    * inkrementelle Backups/Kompression (M4.8) — Restore lehnt fremde
    * Versionen ab (backup_error).
    */
@@ -1616,11 +1543,6 @@ export interface BackupHeader {
   engineVersion: string;
   /** Nächste global_seq des fixierten Standes (log-Manifest). */
   nextGlobalSeq: number;
-  /**
-   * Früheste VERFÜGBARE global_seq des Standes (Retention-Lage im
-   * Moment der Grenzfixierung).
-   */
-  earliestGlobalSeq: number;
   /** Letzte indizierte Position des Standes (LSM-MANIFEST). */
   lastIndexedSeq: number;
   /**
@@ -1713,8 +1635,6 @@ export interface RestoreResponse {
    * nach der Probe).
    */
   nextGlobalSeq: number;
-  /** Früheste verfügbare global_seq des wiederhergestellten Standes. */
-  earliestGlobalSeq: number;
   /** Letzte indizierte Position des wiederhergestellten Standes. */
   lastIndexedSeq: number;
   /**
@@ -4872,79 +4792,6 @@ export const WrongExpectedVersionDetail: MessageFns<WrongExpectedVersionDetail> 
   },
 };
 
-function createBasePositionExpiredDetail(): PositionExpiredDetail {
-  return { earliestAvailable: 0 };
-}
-
-export const PositionExpiredDetail: MessageFns<PositionExpiredDetail> = {
-  encode(message: PositionExpiredDetail, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.earliestAvailable !== 0) {
-      writer.uint32(8).uint64(message.earliestAvailable);
-    }
-    return writer;
-  },
-
-  decode(input: BinaryReader | Uint8Array, length?: number): PositionExpiredDetail {
-    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
-    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
-    if (previousRecursionDepth >= 100) {
-      throw new globalThis.Error("protobuf decode recursion limit exceeded");
-    }
-    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
-    try {
-      const end = length === undefined ? reader.len : reader.pos + length;
-      const message = createBasePositionExpiredDetail();
-      while (reader.pos < end) {
-        const tag = reader.uint32();
-        switch (tag >>> 3) {
-          case 1: {
-            if (tag !== 8) {
-              break;
-            }
-
-            message.earliestAvailable = longToNumber(reader.uint64());
-            continue;
-          }
-        }
-        if ((tag & 7) === 4 || tag === 0) {
-          break;
-        }
-        reader.skip(tag & 7);
-      }
-      return message;
-    } finally {
-      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
-    }
-  },
-
-  fromJSON(object: any): PositionExpiredDetail {
-    return {
-      earliestAvailable: isSet(object.earliestAvailable)
-        ? globalThis.Number(object.earliestAvailable)
-        : isSet(object.earliest_available)
-        ? globalThis.Number(object.earliest_available)
-        : 0,
-    };
-  },
-
-  toJSON(message: PositionExpiredDetail): unknown {
-    const obj: any = {};
-    if (message.earliestAvailable !== 0) {
-      obj.earliestAvailable = Math.round(message.earliestAvailable);
-    }
-    return obj;
-  },
-
-  create<I extends Exact<DeepPartial<PositionExpiredDetail>, I>>(base?: I): PositionExpiredDetail {
-    return PositionExpiredDetail.fromPartial(base ?? ({} as any));
-  },
-  fromPartial<I extends Exact<DeepPartial<PositionExpiredDetail>, I>>(object: I): PositionExpiredDetail {
-    const message = createBasePositionExpiredDetail();
-    message.earliestAvailable = object.earliestAvailable ?? 0;
-    return message;
-  },
-};
-
 function createBaseUniqueViolationDetail(): UniqueViolationDetail {
   return { field: "", value: "", ownerStream: "", ownerSeq: 0 };
 }
@@ -5324,7 +5171,6 @@ export const BackupErrorDetail: MessageFns<BackupErrorDetail> = {
 function createBaseErrorDetail(): ErrorDetail {
   return {
     wrongExpectedVersion: undefined,
-    positionExpired: undefined,
     uniqueViolation: undefined,
     projectionStatus: undefined,
     authError: undefined,
@@ -5336,9 +5182,6 @@ export const ErrorDetail: MessageFns<ErrorDetail> = {
   encode(message: ErrorDetail, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
     if (message.wrongExpectedVersion !== undefined) {
       WrongExpectedVersionDetail.encode(message.wrongExpectedVersion, writer.uint32(10).fork()).join();
-    }
-    if (message.positionExpired !== undefined) {
-      PositionExpiredDetail.encode(message.positionExpired, writer.uint32(18).fork()).join();
     }
     if (message.uniqueViolation !== undefined) {
       UniqueViolationDetail.encode(message.uniqueViolation, writer.uint32(26).fork()).join();
@@ -5374,14 +5217,6 @@ export const ErrorDetail: MessageFns<ErrorDetail> = {
             }
 
             message.wrongExpectedVersion = WrongExpectedVersionDetail.decode(reader, reader.uint32());
-            continue;
-          }
-          case 2: {
-            if (tag !== 18) {
-              break;
-            }
-
-            message.positionExpired = PositionExpiredDetail.decode(reader, reader.uint32());
             continue;
           }
           case 3: {
@@ -5435,11 +5270,6 @@ export const ErrorDetail: MessageFns<ErrorDetail> = {
         : isSet(object.wrong_expected_version)
         ? WrongExpectedVersionDetail.fromJSON(object.wrong_expected_version)
         : undefined,
-      positionExpired: isSet(object.positionExpired)
-        ? PositionExpiredDetail.fromJSON(object.positionExpired)
-        : isSet(object.position_expired)
-        ? PositionExpiredDetail.fromJSON(object.position_expired)
-        : undefined,
       uniqueViolation: isSet(object.uniqueViolation)
         ? UniqueViolationDetail.fromJSON(object.uniqueViolation)
         : isSet(object.unique_violation)
@@ -5468,9 +5298,6 @@ export const ErrorDetail: MessageFns<ErrorDetail> = {
     if (message.wrongExpectedVersion !== undefined) {
       obj.wrongExpectedVersion = WrongExpectedVersionDetail.toJSON(message.wrongExpectedVersion);
     }
-    if (message.positionExpired !== undefined) {
-      obj.positionExpired = PositionExpiredDetail.toJSON(message.positionExpired);
-    }
     if (message.uniqueViolation !== undefined) {
       obj.uniqueViolation = UniqueViolationDetail.toJSON(message.uniqueViolation);
     }
@@ -5493,9 +5320,6 @@ export const ErrorDetail: MessageFns<ErrorDetail> = {
     const message = createBaseErrorDetail();
     message.wrongExpectedVersion = (object.wrongExpectedVersion !== undefined && object.wrongExpectedVersion !== null)
       ? WrongExpectedVersionDetail.fromPartial(object.wrongExpectedVersion)
-      : undefined;
-    message.positionExpired = (object.positionExpired !== undefined && object.positionExpired !== null)
-      ? PositionExpiredDetail.fromPartial(object.positionExpired)
       : undefined;
     message.uniqueViolation = (object.uniqueViolation !== undefined && object.uniqueViolation !== null)
       ? UniqueViolationDetail.fromPartial(object.uniqueViolation)
@@ -5581,15 +5405,7 @@ export const GetStreamInfoRequest: MessageFns<GetStreamInfoRequest> = {
 };
 
 function createBaseStreamMetadata(): StreamMetadata {
-  return {
-    fsync: 0,
-    fsyncPeriodicMs: 0,
-    ceStrict: false,
-    maxCount: undefined,
-    maxAgeMs: undefined,
-    truncateBefore: undefined,
-    uniqueFields: [],
-  };
+  return { fsync: 0, ceStrict: false, uniqueFields: [] };
 }
 
 export const StreamMetadata: MessageFns<StreamMetadata> = {
@@ -5597,20 +5413,8 @@ export const StreamMetadata: MessageFns<StreamMetadata> = {
     if (message.fsync !== 0) {
       writer.uint32(8).int32(message.fsync);
     }
-    if (message.fsyncPeriodicMs !== 0) {
-      writer.uint32(16).uint64(message.fsyncPeriodicMs);
-    }
     if (message.ceStrict !== false) {
       writer.uint32(24).bool(message.ceStrict);
-    }
-    if (message.maxCount !== undefined) {
-      writer.uint32(32).uint64(message.maxCount);
-    }
-    if (message.maxAgeMs !== undefined) {
-      writer.uint32(40).uint64(message.maxAgeMs);
-    }
-    if (message.truncateBefore !== undefined) {
-      writer.uint32(48).uint64(message.truncateBefore);
     }
     for (const v of message.uniqueFields) {
       writer.uint32(58).string(v!);
@@ -5639,44 +5443,12 @@ export const StreamMetadata: MessageFns<StreamMetadata> = {
             message.fsync = reader.int32() as any;
             continue;
           }
-          case 2: {
-            if (tag !== 16) {
-              break;
-            }
-
-            message.fsyncPeriodicMs = longToNumber(reader.uint64());
-            continue;
-          }
           case 3: {
             if (tag !== 24) {
               break;
             }
 
             message.ceStrict = reader.bool();
-            continue;
-          }
-          case 4: {
-            if (tag !== 32) {
-              break;
-            }
-
-            message.maxCount = longToNumber(reader.uint64());
-            continue;
-          }
-          case 5: {
-            if (tag !== 40) {
-              break;
-            }
-
-            message.maxAgeMs = longToNumber(reader.uint64());
-            continue;
-          }
-          case 6: {
-            if (tag !== 48) {
-              break;
-            }
-
-            message.truncateBefore = longToNumber(reader.uint64());
             continue;
           }
           case 7: {
@@ -5702,31 +5474,11 @@ export const StreamMetadata: MessageFns<StreamMetadata> = {
   fromJSON(object: any): StreamMetadata {
     return {
       fsync: isSet(object.fsync) ? fsyncLevelFromJSON(object.fsync) : 0,
-      fsyncPeriodicMs: isSet(object.fsyncPeriodicMs)
-        ? globalThis.Number(object.fsyncPeriodicMs)
-        : isSet(object.fsync_periodic_ms)
-        ? globalThis.Number(object.fsync_periodic_ms)
-        : 0,
       ceStrict: isSet(object.ceStrict)
         ? globalThis.Boolean(object.ceStrict)
         : isSet(object.ce_strict)
         ? globalThis.Boolean(object.ce_strict)
         : false,
-      maxCount: isSet(object.maxCount)
-        ? globalThis.Number(object.maxCount)
-        : isSet(object.max_count)
-        ? globalThis.Number(object.max_count)
-        : undefined,
-      maxAgeMs: isSet(object.maxAgeMs)
-        ? globalThis.Number(object.maxAgeMs)
-        : isSet(object.max_age_ms)
-        ? globalThis.Number(object.max_age_ms)
-        : undefined,
-      truncateBefore: isSet(object.truncateBefore)
-        ? globalThis.Number(object.truncateBefore)
-        : isSet(object.truncate_before)
-        ? globalThis.Number(object.truncate_before)
-        : undefined,
       uniqueFields: globalThis.Array.isArray(object?.uniqueFields)
         ? object.uniqueFields.map((e: any) => globalThis.String(e))
         : globalThis.Array.isArray(object?.unique_fields)
@@ -5740,20 +5492,8 @@ export const StreamMetadata: MessageFns<StreamMetadata> = {
     if (message.fsync !== 0) {
       obj.fsync = fsyncLevelToJSON(message.fsync);
     }
-    if (message.fsyncPeriodicMs !== 0) {
-      obj.fsyncPeriodicMs = Math.round(message.fsyncPeriodicMs);
-    }
     if (message.ceStrict !== false) {
       obj.ceStrict = message.ceStrict;
-    }
-    if (message.maxCount !== undefined) {
-      obj.maxCount = Math.round(message.maxCount);
-    }
-    if (message.maxAgeMs !== undefined) {
-      obj.maxAgeMs = Math.round(message.maxAgeMs);
-    }
-    if (message.truncateBefore !== undefined) {
-      obj.truncateBefore = Math.round(message.truncateBefore);
     }
     if (message.uniqueFields?.length) {
       obj.uniqueFields = message.uniqueFields;
@@ -5767,18 +5507,14 @@ export const StreamMetadata: MessageFns<StreamMetadata> = {
   fromPartial<I extends Exact<DeepPartial<StreamMetadata>, I>>(object: I): StreamMetadata {
     const message = createBaseStreamMetadata();
     message.fsync = object.fsync ?? 0;
-    message.fsyncPeriodicMs = object.fsyncPeriodicMs ?? 0;
     message.ceStrict = object.ceStrict ?? false;
-    message.maxCount = object.maxCount ?? undefined;
-    message.maxAgeMs = object.maxAgeMs ?? undefined;
-    message.truncateBefore = object.truncateBefore ?? undefined;
     message.uniqueFields = object.uniqueFields?.map((e) => e) || [];
     return message;
   },
 };
 
 function createBaseStreamInfo(): StreamInfo {
-  return { stream: "", exists: false, lastVersion: 0, lastGlobalSeq: 0, metadata: undefined, firstAvailableVersion: 0 };
+  return { stream: "", exists: false, lastVersion: 0, lastGlobalSeq: 0, metadata: undefined };
 }
 
 export const StreamInfo: MessageFns<StreamInfo> = {
@@ -5797,9 +5533,6 @@ export const StreamInfo: MessageFns<StreamInfo> = {
     }
     if (message.metadata !== undefined) {
       StreamMetadata.encode(message.metadata, writer.uint32(42).fork()).join();
-    }
-    if (message.firstAvailableVersion !== 0) {
-      writer.uint32(48).uint64(message.firstAvailableVersion);
     }
     return writer;
   },
@@ -5857,14 +5590,6 @@ export const StreamInfo: MessageFns<StreamInfo> = {
             message.metadata = StreamMetadata.decode(reader, reader.uint32());
             continue;
           }
-          case 6: {
-            if (tag !== 48) {
-              break;
-            }
-
-            message.firstAvailableVersion = longToNumber(reader.uint64());
-            continue;
-          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -5892,11 +5617,6 @@ export const StreamInfo: MessageFns<StreamInfo> = {
         ? globalThis.Number(object.last_global_seq)
         : 0,
       metadata: isSet(object.metadata) ? StreamMetadata.fromJSON(object.metadata) : undefined,
-      firstAvailableVersion: isSet(object.firstAvailableVersion)
-        ? globalThis.Number(object.firstAvailableVersion)
-        : isSet(object.first_available_version)
-        ? globalThis.Number(object.first_available_version)
-        : 0,
     };
   },
 
@@ -5917,9 +5637,6 @@ export const StreamInfo: MessageFns<StreamInfo> = {
     if (message.metadata !== undefined) {
       obj.metadata = StreamMetadata.toJSON(message.metadata);
     }
-    if (message.firstAvailableVersion !== 0) {
-      obj.firstAvailableVersion = Math.round(message.firstAvailableVersion);
-    }
     return obj;
   },
 
@@ -5935,7 +5652,6 @@ export const StreamInfo: MessageFns<StreamInfo> = {
     message.metadata = (object.metadata !== undefined && object.metadata !== null)
       ? StreamMetadata.fromPartial(object.metadata)
       : undefined;
-    message.firstAvailableVersion = object.firstAvailableVersion ?? 0;
     return message;
   },
 };
@@ -6399,16 +6115,13 @@ export const UpdateSubscriptionRequest: MessageFns<UpdateSubscriptionRequest> = 
 };
 
 function createBaseDeleteSubscriptionRequest(): DeleteSubscriptionRequest {
-  return { name: "", deleteDlq: false };
+  return { name: "" };
 }
 
 export const DeleteSubscriptionRequest: MessageFns<DeleteSubscriptionRequest> = {
   encode(message: DeleteSubscriptionRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
     if (message.name !== "") {
       writer.uint32(10).string(message.name);
-    }
-    if (message.deleteDlq !== false) {
-      writer.uint32(16).bool(message.deleteDlq);
     }
     return writer;
   },
@@ -6434,14 +6147,6 @@ export const DeleteSubscriptionRequest: MessageFns<DeleteSubscriptionRequest> = 
             message.name = reader.string();
             continue;
           }
-          case 2: {
-            if (tag !== 16) {
-              break;
-            }
-
-            message.deleteDlq = reader.bool();
-            continue;
-          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -6455,23 +6160,13 @@ export const DeleteSubscriptionRequest: MessageFns<DeleteSubscriptionRequest> = 
   },
 
   fromJSON(object: any): DeleteSubscriptionRequest {
-    return {
-      name: isSet(object.name) ? globalThis.String(object.name) : "",
-      deleteDlq: isSet(object.deleteDlq)
-        ? globalThis.Boolean(object.deleteDlq)
-        : isSet(object.delete_dlq)
-        ? globalThis.Boolean(object.delete_dlq)
-        : false,
-    };
+    return { name: isSet(object.name) ? globalThis.String(object.name) : "" };
   },
 
   toJSON(message: DeleteSubscriptionRequest): unknown {
     const obj: any = {};
     if (message.name !== "") {
       obj.name = message.name;
-    }
-    if (message.deleteDlq !== false) {
-      obj.deleteDlq = message.deleteDlq;
     }
     return obj;
   },
@@ -6482,22 +6177,18 @@ export const DeleteSubscriptionRequest: MessageFns<DeleteSubscriptionRequest> = 
   fromPartial<I extends Exact<DeepPartial<DeleteSubscriptionRequest>, I>>(object: I): DeleteSubscriptionRequest {
     const message = createBaseDeleteSubscriptionRequest();
     message.name = object.name ?? "";
-    message.deleteDlq = object.deleteDlq ?? false;
     return message;
   },
 };
 
 function createBaseDeleteSubscriptionResponse(): DeleteSubscriptionResponse {
-  return { deleted: false, dlqDeleted: false };
+  return { deleted: false };
 }
 
 export const DeleteSubscriptionResponse: MessageFns<DeleteSubscriptionResponse> = {
   encode(message: DeleteSubscriptionResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
     if (message.deleted !== false) {
       writer.uint32(8).bool(message.deleted);
-    }
-    if (message.dlqDeleted !== false) {
-      writer.uint32(16).bool(message.dlqDeleted);
     }
     return writer;
   },
@@ -6523,14 +6214,6 @@ export const DeleteSubscriptionResponse: MessageFns<DeleteSubscriptionResponse> 
             message.deleted = reader.bool();
             continue;
           }
-          case 2: {
-            if (tag !== 16) {
-              break;
-            }
-
-            message.dlqDeleted = reader.bool();
-            continue;
-          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -6544,23 +6227,13 @@ export const DeleteSubscriptionResponse: MessageFns<DeleteSubscriptionResponse> 
   },
 
   fromJSON(object: any): DeleteSubscriptionResponse {
-    return {
-      deleted: isSet(object.deleted) ? globalThis.Boolean(object.deleted) : false,
-      dlqDeleted: isSet(object.dlqDeleted)
-        ? globalThis.Boolean(object.dlqDeleted)
-        : isSet(object.dlq_deleted)
-        ? globalThis.Boolean(object.dlq_deleted)
-        : false,
-    };
+    return { deleted: isSet(object.deleted) ? globalThis.Boolean(object.deleted) : false };
   },
 
   toJSON(message: DeleteSubscriptionResponse): unknown {
     const obj: any = {};
     if (message.deleted !== false) {
       obj.deleted = message.deleted;
-    }
-    if (message.dlqDeleted !== false) {
-      obj.dlqDeleted = message.dlqDeleted;
     }
     return obj;
   },
@@ -6571,7 +6244,6 @@ export const DeleteSubscriptionResponse: MessageFns<DeleteSubscriptionResponse> 
   fromPartial<I extends Exact<DeepPartial<DeleteSubscriptionResponse>, I>>(object: I): DeleteSubscriptionResponse {
     const message = createBaseDeleteSubscriptionResponse();
     message.deleted = object.deleted ?? false;
-    message.dlqDeleted = object.dlqDeleted ?? false;
     return message;
   },
 };
@@ -9278,7 +8950,7 @@ export const GetSnapshotRequest: MessageFns<GetSnapshotRequest> = {
 };
 
 function createBaseSnapshotInfo(): SnapshotInfo {
-  return { stream: "", found: false, version: 0, payload: new Uint8Array(0), firstAvailableVersion: 0 };
+  return { stream: "", found: false, version: 0, payload: new Uint8Array(0) };
 }
 
 export const SnapshotInfo: MessageFns<SnapshotInfo> = {
@@ -9294,9 +8966,6 @@ export const SnapshotInfo: MessageFns<SnapshotInfo> = {
     }
     if (message.payload.length !== 0) {
       writer.uint32(34).bytes(message.payload);
-    }
-    if (message.firstAvailableVersion !== 0) {
-      writer.uint32(40).uint64(message.firstAvailableVersion);
     }
     return writer;
   },
@@ -9346,14 +9015,6 @@ export const SnapshotInfo: MessageFns<SnapshotInfo> = {
             message.payload = reader.bytes();
             continue;
           }
-          case 5: {
-            if (tag !== 40) {
-              break;
-            }
-
-            message.firstAvailableVersion = longToNumber(reader.uint64());
-            continue;
-          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -9372,11 +9033,6 @@ export const SnapshotInfo: MessageFns<SnapshotInfo> = {
       found: isSet(object.found) ? globalThis.Boolean(object.found) : false,
       version: isSet(object.version) ? globalThis.Number(object.version) : 0,
       payload: isSet(object.payload) ? bytesFromBase64(object.payload) : new Uint8Array(0),
-      firstAvailableVersion: isSet(object.firstAvailableVersion)
-        ? globalThis.Number(object.firstAvailableVersion)
-        : isSet(object.first_available_version)
-        ? globalThis.Number(object.first_available_version)
-        : 0,
     };
   },
 
@@ -9394,9 +9050,6 @@ export const SnapshotInfo: MessageFns<SnapshotInfo> = {
     if (message.payload.length !== 0) {
       obj.payload = base64FromBytes(message.payload);
     }
-    if (message.firstAvailableVersion !== 0) {
-      obj.firstAvailableVersion = Math.round(message.firstAvailableVersion);
-    }
     return obj;
   },
 
@@ -9409,7 +9062,6 @@ export const SnapshotInfo: MessageFns<SnapshotInfo> = {
     message.found = object.found ?? false;
     message.version = object.version ?? 0;
     message.payload = object.payload ?? new Uint8Array(0);
-    message.firstAvailableVersion = object.firstAvailableVersion ?? 0;
     return message;
   },
 };
@@ -9603,7 +9255,6 @@ export const ServerStatsRequest: MessageFns<ServerStatsRequest> = {
 function createBaseServerStatsResponse(): ServerStatsResponse {
   return {
     lastGlobalSeq: 0,
-    earliestGlobalSeq: 0,
     indexHighWater: 0,
     indexLag: 0,
     memtableBytes: 0,
@@ -9622,9 +9273,6 @@ export const ServerStatsResponse: MessageFns<ServerStatsResponse> = {
   encode(message: ServerStatsResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
     if (message.lastGlobalSeq !== 0) {
       writer.uint32(8).uint64(message.lastGlobalSeq);
-    }
-    if (message.earliestGlobalSeq !== 0) {
-      writer.uint32(16).uint64(message.earliestGlobalSeq);
     }
     if (message.indexHighWater !== 0) {
       writer.uint32(24).uint64(message.indexHighWater);
@@ -9681,14 +9329,6 @@ export const ServerStatsResponse: MessageFns<ServerStatsResponse> = {
             }
 
             message.lastGlobalSeq = longToNumber(reader.uint64());
-            continue;
-          }
-          case 2: {
-            if (tag !== 16) {
-              break;
-            }
-
-            message.earliestGlobalSeq = longToNumber(reader.uint64());
             continue;
           }
           case 3: {
@@ -9798,11 +9438,6 @@ export const ServerStatsResponse: MessageFns<ServerStatsResponse> = {
         : isSet(object.last_global_seq)
         ? globalThis.Number(object.last_global_seq)
         : 0,
-      earliestGlobalSeq: isSet(object.earliestGlobalSeq)
-        ? globalThis.Number(object.earliestGlobalSeq)
-        : isSet(object.earliest_global_seq)
-        ? globalThis.Number(object.earliest_global_seq)
-        : 0,
       indexHighWater: isSet(object.indexHighWater)
         ? globalThis.Number(object.indexHighWater)
         : isSet(object.index_high_water)
@@ -9866,9 +9501,6 @@ export const ServerStatsResponse: MessageFns<ServerStatsResponse> = {
     if (message.lastGlobalSeq !== 0) {
       obj.lastGlobalSeq = Math.round(message.lastGlobalSeq);
     }
-    if (message.earliestGlobalSeq !== 0) {
-      obj.earliestGlobalSeq = Math.round(message.earliestGlobalSeq);
-    }
     if (message.indexHighWater !== 0) {
       obj.indexHighWater = Math.round(message.indexHighWater);
     }
@@ -9911,7 +9543,6 @@ export const ServerStatsResponse: MessageFns<ServerStatsResponse> = {
   fromPartial<I extends Exact<DeepPartial<ServerStatsResponse>, I>>(object: I): ServerStatsResponse {
     const message = createBaseServerStatsResponse();
     message.lastGlobalSeq = object.lastGlobalSeq ?? 0;
-    message.earliestGlobalSeq = object.earliestGlobalSeq ?? 0;
     message.indexHighWater = object.indexHighWater ?? 0;
     message.indexLag = object.indexLag ?? 0;
     message.memtableBytes = object.memtableBytes ?? 0;
@@ -10239,7 +9870,7 @@ export const BackupMessage: MessageFns<BackupMessage> = {
 };
 
 function createBaseBackupHeader(): BackupHeader {
-  return { formatVersion: 0, engineVersion: "", nextGlobalSeq: 0, earliestGlobalSeq: 0, lastIndexedSeq: 0, files: [] };
+  return { formatVersion: 0, engineVersion: "", nextGlobalSeq: 0, lastIndexedSeq: 0, files: [] };
 }
 
 export const BackupHeader: MessageFns<BackupHeader> = {
@@ -10252,9 +9883,6 @@ export const BackupHeader: MessageFns<BackupHeader> = {
     }
     if (message.nextGlobalSeq !== 0) {
       writer.uint32(24).uint64(message.nextGlobalSeq);
-    }
-    if (message.earliestGlobalSeq !== 0) {
-      writer.uint32(32).uint64(message.earliestGlobalSeq);
     }
     if (message.lastIndexedSeq !== 0) {
       writer.uint32(40).uint64(message.lastIndexedSeq);
@@ -10302,14 +9930,6 @@ export const BackupHeader: MessageFns<BackupHeader> = {
             message.nextGlobalSeq = longToNumber(reader.uint64());
             continue;
           }
-          case 4: {
-            if (tag !== 32) {
-              break;
-            }
-
-            message.earliestGlobalSeq = longToNumber(reader.uint64());
-            continue;
-          }
           case 5: {
             if (tag !== 40) {
               break;
@@ -10355,11 +9975,6 @@ export const BackupHeader: MessageFns<BackupHeader> = {
         : isSet(object.next_global_seq)
         ? globalThis.Number(object.next_global_seq)
         : 0,
-      earliestGlobalSeq: isSet(object.earliestGlobalSeq)
-        ? globalThis.Number(object.earliestGlobalSeq)
-        : isSet(object.earliest_global_seq)
-        ? globalThis.Number(object.earliest_global_seq)
-        : 0,
       lastIndexedSeq: isSet(object.lastIndexedSeq)
         ? globalThis.Number(object.lastIndexedSeq)
         : isSet(object.last_indexed_seq)
@@ -10382,9 +9997,6 @@ export const BackupHeader: MessageFns<BackupHeader> = {
     if (message.nextGlobalSeq !== 0) {
       obj.nextGlobalSeq = Math.round(message.nextGlobalSeq);
     }
-    if (message.earliestGlobalSeq !== 0) {
-      obj.earliestGlobalSeq = Math.round(message.earliestGlobalSeq);
-    }
     if (message.lastIndexedSeq !== 0) {
       obj.lastIndexedSeq = Math.round(message.lastIndexedSeq);
     }
@@ -10402,7 +10014,6 @@ export const BackupHeader: MessageFns<BackupHeader> = {
     message.formatVersion = object.formatVersion ?? 0;
     message.engineVersion = object.engineVersion ?? "";
     message.nextGlobalSeq = object.nextGlobalSeq ?? 0;
-    message.earliestGlobalSeq = object.earliestGlobalSeq ?? 0;
     message.lastIndexedSeq = object.lastIndexedSeq ?? 0;
     message.files = object.files?.map((e) => BackupFile.fromPartial(e)) || [];
     return message;
@@ -10776,16 +10387,13 @@ export const RestoreStart: MessageFns<RestoreStart> = {
 };
 
 function createBaseRestoreResponse(): RestoreResponse {
-  return { nextGlobalSeq: 0, earliestGlobalSeq: 0, lastIndexedSeq: 0, ok: false };
+  return { nextGlobalSeq: 0, lastIndexedSeq: 0, ok: false };
 }
 
 export const RestoreResponse: MessageFns<RestoreResponse> = {
   encode(message: RestoreResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
     if (message.nextGlobalSeq !== 0) {
       writer.uint32(8).uint64(message.nextGlobalSeq);
-    }
-    if (message.earliestGlobalSeq !== 0) {
-      writer.uint32(16).uint64(message.earliestGlobalSeq);
     }
     if (message.lastIndexedSeq !== 0) {
       writer.uint32(24).uint64(message.lastIndexedSeq);
@@ -10815,14 +10423,6 @@ export const RestoreResponse: MessageFns<RestoreResponse> = {
             }
 
             message.nextGlobalSeq = longToNumber(reader.uint64());
-            continue;
-          }
-          case 2: {
-            if (tag !== 16) {
-              break;
-            }
-
-            message.earliestGlobalSeq = longToNumber(reader.uint64());
             continue;
           }
           case 3: {
@@ -10860,11 +10460,6 @@ export const RestoreResponse: MessageFns<RestoreResponse> = {
         : isSet(object.next_global_seq)
         ? globalThis.Number(object.next_global_seq)
         : 0,
-      earliestGlobalSeq: isSet(object.earliestGlobalSeq)
-        ? globalThis.Number(object.earliestGlobalSeq)
-        : isSet(object.earliest_global_seq)
-        ? globalThis.Number(object.earliest_global_seq)
-        : 0,
       lastIndexedSeq: isSet(object.lastIndexedSeq)
         ? globalThis.Number(object.lastIndexedSeq)
         : isSet(object.last_indexed_seq)
@@ -10878,9 +10473,6 @@ export const RestoreResponse: MessageFns<RestoreResponse> = {
     const obj: any = {};
     if (message.nextGlobalSeq !== 0) {
       obj.nextGlobalSeq = Math.round(message.nextGlobalSeq);
-    }
-    if (message.earliestGlobalSeq !== 0) {
-      obj.earliestGlobalSeq = Math.round(message.earliestGlobalSeq);
     }
     if (message.lastIndexedSeq !== 0) {
       obj.lastIndexedSeq = Math.round(message.lastIndexedSeq);
@@ -10897,7 +10489,6 @@ export const RestoreResponse: MessageFns<RestoreResponse> = {
   fromPartial<I extends Exact<DeepPartial<RestoreResponse>, I>>(object: I): RestoreResponse {
     const message = createBaseRestoreResponse();
     message.nextGlobalSeq = object.nextGlobalSeq ?? 0;
-    message.earliestGlobalSeq = object.earliestGlobalSeq ?? 0;
     message.lastIndexedSeq = object.lastIndexedSeq ?? 0;
     message.ok = object.ok ?? false;
     return message;
@@ -10944,9 +10535,8 @@ export const ReplayDBService = {
   },
   /**
    * Vorwärts-Lesen des globalen Logs ab `from_seq` (0 = vom Anfang, sonst
-   * Events mit global_seq >= from_seq), aufsteigend, max Events. Liegt
-   * `from_seq` vor der frühesten verfügbaren Position (Retention), terminiert
-   * der RPC mit OutOfRange + PositionExpiredDetail.
+   * Events mit global_seq >= from_seq), aufsteigend, max Events. Das Log ist
+   * strikt append-only; alle geschriebenen Positionen bleiben lesbar.
    */
   readAll: {
     path: "/replaydb.ReplayDB/ReadAll" as const,
@@ -11025,7 +10615,10 @@ export const ReplayDBService = {
     responseSerialize: (value: SubscriptionInfo): Buffer => Buffer.from(SubscriptionInfo.encode(value).finish()),
     responseDeserialize: (value: Buffer): SubscriptionInfo => SubscriptionInfo.decode(value),
   },
-  /** Löscht State und optional die Dead-Letter-Queue; nur wenn inaktiv. */
+  /**
+   * Löscht ausschließlich Subscription-State; nur wenn inaktiv. Die
+   * Dead-Letter-Queue bleibt als strikt append-only Stream erhalten.
+   */
   deleteSubscription: {
     path: "/replaydb.ReplayDB/DeleteSubscription" as const,
     requestStream: false as const,
@@ -11255,7 +10848,8 @@ export const ReplayDBService = {
    * ---- Snapshots (M3, T7.4/T7.8) ----
    * Client-supplied, opake Bytes (A8 — die DB kennt keine Aggregat-
    * Schemas); pro Stream genau ein Snapshot (überschreibt). Durable bei
-   * Ack (synchroner Flush, M3.6.3).
+   * Ack: synchroner LSM-Flush + fsync (M3.6.3) — Snapshots sind System-
+   * State in der LSM, nicht Teil des Append-Logs.
    */
   setSnapshot: {
     path: "/replaydb.ReplayDB/SetSnapshot" as const,
@@ -11267,8 +10861,8 @@ export const ReplayDBService = {
     responseDeserialize: (value: Buffer): SetSnapshotResponse => SetSnapshotResponse.decode(value),
   },
   /**
-   * Liefert found/version/payload/first_available_version; kein Snapshot
-   * → found = false (kein Fehler).
+   * Liefert found/version/payload; kein Snapshot → found = false (kein
+   * Fehler).
    */
   getSnapshot: {
     path: "/replaydb.ReplayDB/GetSnapshot" as const,
@@ -11377,9 +10971,8 @@ export interface ReplayDBServer extends UntypedServiceImplementation {
   readStream: handleServerStreamingCall<ReadStreamRequest, ReadResult>;
   /**
    * Vorwärts-Lesen des globalen Logs ab `from_seq` (0 = vom Anfang, sonst
-   * Events mit global_seq >= from_seq), aufsteigend, max Events. Liegt
-   * `from_seq` vor der frühesten verfügbaren Position (Retention), terminiert
-   * der RPC mit OutOfRange + PositionExpiredDetail.
+   * Events mit global_seq >= from_seq), aufsteigend, max Events. Das Log ist
+   * strikt append-only; alle geschriebenen Positionen bleiben lesbar.
    */
   readAll: handleServerStreamingCall<ReadAllRequest, ReadResult>;
   /**
@@ -11407,7 +11000,10 @@ export interface ReplayDBServer extends UntypedServiceImplementation {
    * inaktiv (kein Member verbunden), sonst FailedPrecondition.
    */
   updateSubscription: handleUnaryCall<UpdateSubscriptionRequest, SubscriptionInfo>;
-  /** Löscht State und optional die Dead-Letter-Queue; nur wenn inaktiv. */
+  /**
+   * Löscht ausschließlich Subscription-State; nur wenn inaktiv. Die
+   * Dead-Letter-Queue bleibt als strikt append-only Stream erhalten.
+   */
   deleteSubscription: handleUnaryCall<DeleteSubscriptionRequest, DeleteSubscriptionResponse>;
   /** Konfiguration, Checkpoint, DLQ-Größe, verbundene Member. */
   getSubscriptionInfo: handleUnaryCall<GetSubscriptionInfoRequest, SubscriptionInfo>;
@@ -11491,12 +11087,13 @@ export interface ReplayDBServer extends UntypedServiceImplementation {
    * ---- Snapshots (M3, T7.4/T7.8) ----
    * Client-supplied, opake Bytes (A8 — die DB kennt keine Aggregat-
    * Schemas); pro Stream genau ein Snapshot (überschreibt). Durable bei
-   * Ack (synchroner Flush, M3.6.3).
+   * Ack: synchroner LSM-Flush + fsync (M3.6.3) — Snapshots sind System-
+   * State in der LSM, nicht Teil des Append-Logs.
    */
   setSnapshot: handleUnaryCall<SetSnapshotRequest, SetSnapshotResponse>;
   /**
-   * Liefert found/version/payload/first_available_version; kein Snapshot
-   * → found = false (kein Fehler).
+   * Liefert found/version/payload; kein Snapshot → found = false (kein
+   * Fehler).
    */
   getSnapshot: handleUnaryCall<GetSnapshotRequest, SnapshotInfo>;
   /** Entfernt den Snapshot; idempotent (keiner da → deleted = false). */
@@ -11574,9 +11171,8 @@ export interface ReplayDBClient extends Client {
   ): ClientReadableStream<ReadResult>;
   /**
    * Vorwärts-Lesen des globalen Logs ab `from_seq` (0 = vom Anfang, sonst
-   * Events mit global_seq >= from_seq), aufsteigend, max Events. Liegt
-   * `from_seq` vor der frühesten verfügbaren Position (Retention), terminiert
-   * der RPC mit OutOfRange + PositionExpiredDetail.
+   * Events mit global_seq >= from_seq), aufsteigend, max Events. Das Log ist
+   * strikt append-only; alle geschriebenen Positionen bleiben lesbar.
    */
   readAll(request: ReadAllRequest, options?: Partial<CallOptions>): ClientReadableStream<ReadResult>;
   readAll(
@@ -11667,7 +11263,10 @@ export interface ReplayDBClient extends Client {
     options: Partial<CallOptions>,
     callback: (error: ServiceError | null, response: SubscriptionInfo) => void,
   ): ClientUnaryCall;
-  /** Löscht State und optional die Dead-Letter-Queue; nur wenn inaktiv. */
+  /**
+   * Löscht ausschließlich Subscription-State; nur wenn inaktiv. Die
+   * Dead-Letter-Queue bleibt als strikt append-only Stream erhalten.
+   */
   deleteSubscription(
     request: DeleteSubscriptionRequest,
     callback: (error: ServiceError | null, response: DeleteSubscriptionResponse) => void,
@@ -11957,7 +11556,8 @@ export interface ReplayDBClient extends Client {
    * ---- Snapshots (M3, T7.4/T7.8) ----
    * Client-supplied, opake Bytes (A8 — die DB kennt keine Aggregat-
    * Schemas); pro Stream genau ein Snapshot (überschreibt). Durable bei
-   * Ack (synchroner Flush, M3.6.3).
+   * Ack: synchroner LSM-Flush + fsync (M3.6.3) — Snapshots sind System-
+   * State in der LSM, nicht Teil des Append-Logs.
    */
   setSnapshot(
     request: SetSnapshotRequest,
@@ -11975,8 +11575,8 @@ export interface ReplayDBClient extends Client {
     callback: (error: ServiceError | null, response: SetSnapshotResponse) => void,
   ): ClientUnaryCall;
   /**
-   * Liefert found/version/payload/first_available_version; kein Snapshot
-   * → found = false (kein Fehler).
+   * Liefert found/version/payload; kein Snapshot → found = false (kein
+   * Fehler).
    */
   getSnapshot(
     request: GetSnapshotRequest,
