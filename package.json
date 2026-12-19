@@ -1,6 +1,6 @@
 {
   "name": "@replay-db/replaydb-api",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "TypeScript-gRPC-Client für replaydb, generiert aus replaydb.proto (ts-proto + @grpc/grpc-js)",
   "license": "Apache-2.0",
   "type": "module",

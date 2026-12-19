@@ -878,6 +878,22 @@ export interface BackupErrorDetail {
 }
 
 /**
+ * Rich-Error-Detail zu Vault/Secret-Fehlern (Konzept
+ * docs/konzept-secrets.md): gelöschtes Secret ("erased"), Vault nicht
+ * konfiguriert ("vault_not_configured"), Referenz auf unbekanntes Secret
+ * beim Append ("unknown_secret"). Typisch FailedPrecondition bzw.
+ * InvalidArgument; befüllt server-seitig über
+ * error_details::status_with_detail.
+ */
+export interface SecretErrorDetail {
+  /**
+   * Maschinenlesbarer Grund: "erased", "vault_not_configured",
+   * "unknown_secret", "subject_mismatch".
+   */
+  reason: string;
+}
+
+/**
  * Maschinell auswertbares Rich-Error-Detail. Wird prost-encodiert als ERSTE
  * Detail-Bytes in tonic::Status.details() gelegt — bewusst KEIN
  * google.rpc.Any; Begründung und Kodierung:
@@ -889,6 +905,62 @@ export interface ErrorDetail {
   projectionStatus?: ProjectionStatusDetail | undefined;
   authError?: AuthErrorDetail | undefined;
   backupError?: BackupErrorDetail | undefined;
+  secretError?: SecretErrorDetail | undefined;
+}
+
+export interface PutSecretRequest {
+  /**
+   * Fachlicher Owner des Secrets (z. B. Personen-Kennung "user-123").
+   * Bestimmt den Verschlüsselungsschlüssel (DEK pro Subject) und damit
+   * die Lösch-Granularität des EraseSubject (Crypto-Shredding).
+   */
+  subject: string;
+  /** Klartext-Wert (wird serverseitig verschlüsselt abgelegt). */
+  value: Uint8Array;
+  /**
+   * Leer = neues Secret (Server vergibt UUID, version = 1); gesetzt =
+   * Update bestehender Secret (version + 1, subject muss stimmen).
+   */
+  secretId: Uint8Array;
+}
+
+export interface PutSecretResponse {
+  /** Vergebene Secret-ID (16B UUID) für die Event-Referenz. */
+  secretId: Uint8Array;
+  /** Vergebene Version (1 beim Anlegen, +1 je Update). */
+  version: number;
+}
+
+export interface GetSecretRequest {
+  secretId: Uint8Array;
+  version: number;
+}
+
+export interface GetSecretResponse {
+  /** Entschlüsselter Klartext. */
+  value: Uint8Array;
+  /** Fachlicher Owner des Secrets. */
+  subject: string;
+}
+
+export interface EraseSecretRequest {
+  secretId: Uint8Array;
+  version: number;
+}
+
+export interface EraseSecretResponse {
+  /** true = Version existierte und ist jetzt gelöscht; false = unbekannt. */
+  erased: boolean;
+}
+
+export interface EraseSubjectRequest {
+  /** Subject dessen Schlüssel zerstört wird (Crypto-Shredding). */
+  subject: string;
+}
+
+export interface EraseSubjectResponse {
+  /** Anzahl der Secret-Versionen des Subjects, die damit unlesbar werden. */
+  erasedSecrets: number;
 }
 
 export interface GetStreamInfoRequest {
@@ -1255,6 +1327,18 @@ export interface ProjectionInfo {
    * checkpoint, Änderungen laufen über ResetProjection).
    */
   startSeq: number;
+  /**
+   * Blue/Green (M3.7): läuft gerade ein Hintergrund-Update (Rebuild der
+   * neuen Konfiguration im Schatten-Namensraum)? Der Switch geschieht
+   * automatisch, sobald der Schatten am Log-Head ist.
+   */
+  updateInProgress: boolean;
+  /**
+   * Blue/Green (M3.7): Fehlertext des zuletzt ABGEBROCHENEN
+   * Hintergrund-Updates (Schatten gescheitert — die alte Konfiguration
+   * bleibt aktiv). Leer, wenn kein Update abgebrochen wurde.
+   */
+  updateError: string;
 }
 
 /** Liest EINEN State-Eintrag des Read Models (M3.5 get-state). */
@@ -1263,6 +1347,17 @@ export interface GetModelRequest {
   projection: string;
   /** State-Key. */
   key: string;
+  /**
+   * Read-your-writes (M3.6.7): vor dem Lesen wartet der Server IN-PROCESS
+   * (Watch-Kanal der Projektions-Runtime, kein zusätzlicher Roundtrip),
+   * bis die Projektion diese global_seq BETRACHTET hat (processed >= min_seq,
+   * inklusive gefilterter Events — wie WaitForProjection). 0 = kein Warten
+   * (Default, abwärtskompatibel). Timeout = Server-Default
+   * (ServerConfig.projection_wait_timeout_ms); Ablauf → DeadlineExceeded,
+   * inaktive Projektion → FailedPrecondition, jeweils mit
+   * projection_status-Rich-Detail.
+   */
+  minSeq: number;
 }
 
 export interface GetModelResponse {
@@ -1290,6 +1385,13 @@ export interface ScanModelsRequest {
    * ServerConfig, M3.6.5).
    */
   limit: number;
+  /**
+   * Read-your-writes (M3.6.7): wie GetModelRequest.min_seq — der Server
+   * wartet vor dem Scan in-process auf processed >= min_seq. 0 = kein
+   * Warten (Default). Gilt nur für DIESE Seite; Paging-Folgeanfragen
+   * setzen 0 (die Daten sind nach der ersten Seite ohnehin sichtbar).
+   */
+  minSeq: number;
 }
 
 /** Eintrag des Read Models — Strom-Element von ScanModels und IndexQuery. */
@@ -1321,6 +1423,13 @@ export interface IndexQueryRequest {
    * ServerConfig).
    */
   limit: number;
+  /**
+   * Read-your-writes (M3.6.7): wie GetModelRequest.min_seq — der Server
+   * wartet vor der Index-Auflösung in-process auf processed >= min_seq.
+   * 0 = kein Warten (Default). Gilt nur für DIESE Seite (Paging-Folgen
+   * setzen 0).
+   */
+  minSeq: number;
 }
 
 /**
@@ -5168,6 +5277,73 @@ export const BackupErrorDetail: MessageFns<BackupErrorDetail> = {
   },
 };
 
+function createBaseSecretErrorDetail(): SecretErrorDetail {
+  return { reason: "" };
+}
+
+export const SecretErrorDetail: MessageFns<SecretErrorDetail> = {
+  encode(message: SecretErrorDetail, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.reason !== "") {
+      writer.uint32(10).string(message.reason);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): SecretErrorDetail {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseSecretErrorDetail();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.reason = reader.string();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): SecretErrorDetail {
+    return { reason: isSet(object.reason) ? globalThis.String(object.reason) : "" };
+  },
+
+  toJSON(message: SecretErrorDetail): unknown {
+    const obj: any = {};
+    if (message.reason !== "") {
+      obj.reason = message.reason;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<SecretErrorDetail>, I>>(base?: I): SecretErrorDetail {
+    return SecretErrorDetail.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<SecretErrorDetail>, I>>(object: I): SecretErrorDetail {
+    const message = createBaseSecretErrorDetail();
+    message.reason = object.reason ?? "";
+    return message;
+  },
+};
+
 function createBaseErrorDetail(): ErrorDetail {
   return {
     wrongExpectedVersion: undefined,
@@ -5175,6 +5351,7 @@ function createBaseErrorDetail(): ErrorDetail {
     projectionStatus: undefined,
     authError: undefined,
     backupError: undefined,
+    secretError: undefined,
   };
 }
 
@@ -5194,6 +5371,9 @@ export const ErrorDetail: MessageFns<ErrorDetail> = {
     }
     if (message.backupError !== undefined) {
       BackupErrorDetail.encode(message.backupError, writer.uint32(50).fork()).join();
+    }
+    if (message.secretError !== undefined) {
+      SecretErrorDetail.encode(message.secretError, writer.uint32(58).fork()).join();
     }
     return writer;
   },
@@ -5251,6 +5431,14 @@ export const ErrorDetail: MessageFns<ErrorDetail> = {
             message.backupError = BackupErrorDetail.decode(reader, reader.uint32());
             continue;
           }
+          case 7: {
+            if (tag !== 58) {
+              break;
+            }
+
+            message.secretError = SecretErrorDetail.decode(reader, reader.uint32());
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -5290,6 +5478,11 @@ export const ErrorDetail: MessageFns<ErrorDetail> = {
         : isSet(object.backup_error)
         ? BackupErrorDetail.fromJSON(object.backup_error)
         : undefined,
+      secretError: isSet(object.secretError)
+        ? SecretErrorDetail.fromJSON(object.secretError)
+        : isSet(object.secret_error)
+        ? SecretErrorDetail.fromJSON(object.secret_error)
+        : undefined,
     };
   },
 
@@ -5309,6 +5502,9 @@ export const ErrorDetail: MessageFns<ErrorDetail> = {
     }
     if (message.backupError !== undefined) {
       obj.backupError = BackupErrorDetail.toJSON(message.backupError);
+    }
+    if (message.secretError !== undefined) {
+      obj.secretError = SecretErrorDetail.toJSON(message.secretError);
     }
     return obj;
   },
@@ -5333,6 +5529,673 @@ export const ErrorDetail: MessageFns<ErrorDetail> = {
     message.backupError = (object.backupError !== undefined && object.backupError !== null)
       ? BackupErrorDetail.fromPartial(object.backupError)
       : undefined;
+    message.secretError = (object.secretError !== undefined && object.secretError !== null)
+      ? SecretErrorDetail.fromPartial(object.secretError)
+      : undefined;
+    return message;
+  },
+};
+
+function createBasePutSecretRequest(): PutSecretRequest {
+  return { subject: "", value: new Uint8Array(0), secretId: new Uint8Array(0) };
+}
+
+export const PutSecretRequest: MessageFns<PutSecretRequest> = {
+  encode(message: PutSecretRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.subject !== "") {
+      writer.uint32(10).string(message.subject);
+    }
+    if (message.value.length !== 0) {
+      writer.uint32(18).bytes(message.value);
+    }
+    if (message.secretId.length !== 0) {
+      writer.uint32(26).bytes(message.secretId);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): PutSecretRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBasePutSecretRequest();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.subject = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.value = reader.bytes();
+            continue;
+          }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.secretId = reader.bytes();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): PutSecretRequest {
+    return {
+      subject: isSet(object.subject) ? globalThis.String(object.subject) : "",
+      value: isSet(object.value) ? bytesFromBase64(object.value) : new Uint8Array(0),
+      secretId: isSet(object.secretId)
+        ? bytesFromBase64(object.secretId)
+        : isSet(object.secret_id)
+        ? bytesFromBase64(object.secret_id)
+        : new Uint8Array(0),
+    };
+  },
+
+  toJSON(message: PutSecretRequest): unknown {
+    const obj: any = {};
+    if (message.subject !== "") {
+      obj.subject = message.subject;
+    }
+    if (message.value.length !== 0) {
+      obj.value = base64FromBytes(message.value);
+    }
+    if (message.secretId.length !== 0) {
+      obj.secretId = base64FromBytes(message.secretId);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<PutSecretRequest>, I>>(base?: I): PutSecretRequest {
+    return PutSecretRequest.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<PutSecretRequest>, I>>(object: I): PutSecretRequest {
+    const message = createBasePutSecretRequest();
+    message.subject = object.subject ?? "";
+    message.value = object.value ?? new Uint8Array(0);
+    message.secretId = object.secretId ?? new Uint8Array(0);
+    return message;
+  },
+};
+
+function createBasePutSecretResponse(): PutSecretResponse {
+  return { secretId: new Uint8Array(0), version: 0 };
+}
+
+export const PutSecretResponse: MessageFns<PutSecretResponse> = {
+  encode(message: PutSecretResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.secretId.length !== 0) {
+      writer.uint32(10).bytes(message.secretId);
+    }
+    if (message.version !== 0) {
+      writer.uint32(16).uint64(message.version);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): PutSecretResponse {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBasePutSecretResponse();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.secretId = reader.bytes();
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.version = longToNumber(reader.uint64());
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): PutSecretResponse {
+    return {
+      secretId: isSet(object.secretId)
+        ? bytesFromBase64(object.secretId)
+        : isSet(object.secret_id)
+        ? bytesFromBase64(object.secret_id)
+        : new Uint8Array(0),
+      version: isSet(object.version) ? globalThis.Number(object.version) : 0,
+    };
+  },
+
+  toJSON(message: PutSecretResponse): unknown {
+    const obj: any = {};
+    if (message.secretId.length !== 0) {
+      obj.secretId = base64FromBytes(message.secretId);
+    }
+    if (message.version !== 0) {
+      obj.version = Math.round(message.version);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<PutSecretResponse>, I>>(base?: I): PutSecretResponse {
+    return PutSecretResponse.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<PutSecretResponse>, I>>(object: I): PutSecretResponse {
+    const message = createBasePutSecretResponse();
+    message.secretId = object.secretId ?? new Uint8Array(0);
+    message.version = object.version ?? 0;
+    return message;
+  },
+};
+
+function createBaseGetSecretRequest(): GetSecretRequest {
+  return { secretId: new Uint8Array(0), version: 0 };
+}
+
+export const GetSecretRequest: MessageFns<GetSecretRequest> = {
+  encode(message: GetSecretRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.secretId.length !== 0) {
+      writer.uint32(10).bytes(message.secretId);
+    }
+    if (message.version !== 0) {
+      writer.uint32(16).uint64(message.version);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): GetSecretRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseGetSecretRequest();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.secretId = reader.bytes();
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.version = longToNumber(reader.uint64());
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): GetSecretRequest {
+    return {
+      secretId: isSet(object.secretId)
+        ? bytesFromBase64(object.secretId)
+        : isSet(object.secret_id)
+        ? bytesFromBase64(object.secret_id)
+        : new Uint8Array(0),
+      version: isSet(object.version) ? globalThis.Number(object.version) : 0,
+    };
+  },
+
+  toJSON(message: GetSecretRequest): unknown {
+    const obj: any = {};
+    if (message.secretId.length !== 0) {
+      obj.secretId = base64FromBytes(message.secretId);
+    }
+    if (message.version !== 0) {
+      obj.version = Math.round(message.version);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<GetSecretRequest>, I>>(base?: I): GetSecretRequest {
+    return GetSecretRequest.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<GetSecretRequest>, I>>(object: I): GetSecretRequest {
+    const message = createBaseGetSecretRequest();
+    message.secretId = object.secretId ?? new Uint8Array(0);
+    message.version = object.version ?? 0;
+    return message;
+  },
+};
+
+function createBaseGetSecretResponse(): GetSecretResponse {
+  return { value: new Uint8Array(0), subject: "" };
+}
+
+export const GetSecretResponse: MessageFns<GetSecretResponse> = {
+  encode(message: GetSecretResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.value.length !== 0) {
+      writer.uint32(10).bytes(message.value);
+    }
+    if (message.subject !== "") {
+      writer.uint32(18).string(message.subject);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): GetSecretResponse {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseGetSecretResponse();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.value = reader.bytes();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.subject = reader.string();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): GetSecretResponse {
+    return {
+      value: isSet(object.value) ? bytesFromBase64(object.value) : new Uint8Array(0),
+      subject: isSet(object.subject) ? globalThis.String(object.subject) : "",
+    };
+  },
+
+  toJSON(message: GetSecretResponse): unknown {
+    const obj: any = {};
+    if (message.value.length !== 0) {
+      obj.value = base64FromBytes(message.value);
+    }
+    if (message.subject !== "") {
+      obj.subject = message.subject;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<GetSecretResponse>, I>>(base?: I): GetSecretResponse {
+    return GetSecretResponse.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<GetSecretResponse>, I>>(object: I): GetSecretResponse {
+    const message = createBaseGetSecretResponse();
+    message.value = object.value ?? new Uint8Array(0);
+    message.subject = object.subject ?? "";
+    return message;
+  },
+};
+
+function createBaseEraseSecretRequest(): EraseSecretRequest {
+  return { secretId: new Uint8Array(0), version: 0 };
+}
+
+export const EraseSecretRequest: MessageFns<EraseSecretRequest> = {
+  encode(message: EraseSecretRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.secretId.length !== 0) {
+      writer.uint32(10).bytes(message.secretId);
+    }
+    if (message.version !== 0) {
+      writer.uint32(16).uint64(message.version);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): EraseSecretRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseEraseSecretRequest();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.secretId = reader.bytes();
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.version = longToNumber(reader.uint64());
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): EraseSecretRequest {
+    return {
+      secretId: isSet(object.secretId)
+        ? bytesFromBase64(object.secretId)
+        : isSet(object.secret_id)
+        ? bytesFromBase64(object.secret_id)
+        : new Uint8Array(0),
+      version: isSet(object.version) ? globalThis.Number(object.version) : 0,
+    };
+  },
+
+  toJSON(message: EraseSecretRequest): unknown {
+    const obj: any = {};
+    if (message.secretId.length !== 0) {
+      obj.secretId = base64FromBytes(message.secretId);
+    }
+    if (message.version !== 0) {
+      obj.version = Math.round(message.version);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<EraseSecretRequest>, I>>(base?: I): EraseSecretRequest {
+    return EraseSecretRequest.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<EraseSecretRequest>, I>>(object: I): EraseSecretRequest {
+    const message = createBaseEraseSecretRequest();
+    message.secretId = object.secretId ?? new Uint8Array(0);
+    message.version = object.version ?? 0;
+    return message;
+  },
+};
+
+function createBaseEraseSecretResponse(): EraseSecretResponse {
+  return { erased: false };
+}
+
+export const EraseSecretResponse: MessageFns<EraseSecretResponse> = {
+  encode(message: EraseSecretResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.erased !== false) {
+      writer.uint32(8).bool(message.erased);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): EraseSecretResponse {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseEraseSecretResponse();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 8) {
+              break;
+            }
+
+            message.erased = reader.bool();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): EraseSecretResponse {
+    return { erased: isSet(object.erased) ? globalThis.Boolean(object.erased) : false };
+  },
+
+  toJSON(message: EraseSecretResponse): unknown {
+    const obj: any = {};
+    if (message.erased !== false) {
+      obj.erased = message.erased;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<EraseSecretResponse>, I>>(base?: I): EraseSecretResponse {
+    return EraseSecretResponse.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<EraseSecretResponse>, I>>(object: I): EraseSecretResponse {
+    const message = createBaseEraseSecretResponse();
+    message.erased = object.erased ?? false;
+    return message;
+  },
+};
+
+function createBaseEraseSubjectRequest(): EraseSubjectRequest {
+  return { subject: "" };
+}
+
+export const EraseSubjectRequest: MessageFns<EraseSubjectRequest> = {
+  encode(message: EraseSubjectRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.subject !== "") {
+      writer.uint32(10).string(message.subject);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): EraseSubjectRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseEraseSubjectRequest();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.subject = reader.string();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): EraseSubjectRequest {
+    return { subject: isSet(object.subject) ? globalThis.String(object.subject) : "" };
+  },
+
+  toJSON(message: EraseSubjectRequest): unknown {
+    const obj: any = {};
+    if (message.subject !== "") {
+      obj.subject = message.subject;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<EraseSubjectRequest>, I>>(base?: I): EraseSubjectRequest {
+    return EraseSubjectRequest.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<EraseSubjectRequest>, I>>(object: I): EraseSubjectRequest {
+    const message = createBaseEraseSubjectRequest();
+    message.subject = object.subject ?? "";
+    return message;
+  },
+};
+
+function createBaseEraseSubjectResponse(): EraseSubjectResponse {
+  return { erasedSecrets: 0 };
+}
+
+export const EraseSubjectResponse: MessageFns<EraseSubjectResponse> = {
+  encode(message: EraseSubjectResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.erasedSecrets !== 0) {
+      writer.uint32(8).uint64(message.erasedSecrets);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): EraseSubjectResponse {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseEraseSubjectResponse();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 8) {
+              break;
+            }
+
+            message.erasedSecrets = longToNumber(reader.uint64());
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): EraseSubjectResponse {
+    return {
+      erasedSecrets: isSet(object.erasedSecrets)
+        ? globalThis.Number(object.erasedSecrets)
+        : isSet(object.erased_secrets)
+        ? globalThis.Number(object.erased_secrets)
+        : 0,
+    };
+  },
+
+  toJSON(message: EraseSubjectResponse): unknown {
+    const obj: any = {};
+    if (message.erasedSecrets !== 0) {
+      obj.erasedSecrets = Math.round(message.erasedSecrets);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<EraseSubjectResponse>, I>>(base?: I): EraseSubjectResponse {
+    return EraseSubjectResponse.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<EraseSubjectResponse>, I>>(object: I): EraseSubjectResponse {
+    const message = createBaseEraseSubjectResponse();
+    message.erasedSecrets = object.erasedSecrets ?? 0;
     return message;
   },
 };
@@ -7783,6 +8646,8 @@ function createBaseProjectionInfo(): ProjectionInfo {
     eventsProcessed: 0,
     eventsFailed: 0,
     startSeq: 0,
+    updateInProgress: false,
+    updateError: "",
   };
 }
 
@@ -7820,6 +8685,12 @@ export const ProjectionInfo: MessageFns<ProjectionInfo> = {
     }
     if (message.startSeq !== 0) {
       writer.uint32(88).uint64(message.startSeq);
+    }
+    if (message.updateInProgress !== false) {
+      writer.uint32(96).bool(message.updateInProgress);
+    }
+    if (message.updateError !== "") {
+      writer.uint32(106).string(message.updateError);
     }
     return writer;
   },
@@ -7925,6 +8796,22 @@ export const ProjectionInfo: MessageFns<ProjectionInfo> = {
             message.startSeq = longToNumber(reader.uint64());
             continue;
           }
+          case 12: {
+            if (tag !== 96) {
+              break;
+            }
+
+            message.updateInProgress = reader.bool();
+            continue;
+          }
+          case 13: {
+            if (tag !== 106) {
+              break;
+            }
+
+            message.updateError = reader.string();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -7966,6 +8853,16 @@ export const ProjectionInfo: MessageFns<ProjectionInfo> = {
         : isSet(object.start_seq)
         ? globalThis.Number(object.start_seq)
         : 0,
+      updateInProgress: isSet(object.updateInProgress)
+        ? globalThis.Boolean(object.updateInProgress)
+        : isSet(object.update_in_progress)
+        ? globalThis.Boolean(object.update_in_progress)
+        : false,
+      updateError: isSet(object.updateError)
+        ? globalThis.String(object.updateError)
+        : isSet(object.update_error)
+        ? globalThis.String(object.update_error)
+        : "",
     };
   },
 
@@ -8004,6 +8901,12 @@ export const ProjectionInfo: MessageFns<ProjectionInfo> = {
     if (message.startSeq !== 0) {
       obj.startSeq = Math.round(message.startSeq);
     }
+    if (message.updateInProgress !== false) {
+      obj.updateInProgress = message.updateInProgress;
+    }
+    if (message.updateError !== "") {
+      obj.updateError = message.updateError;
+    }
     return obj;
   },
 
@@ -8027,12 +8930,14 @@ export const ProjectionInfo: MessageFns<ProjectionInfo> = {
     message.eventsProcessed = object.eventsProcessed ?? 0;
     message.eventsFailed = object.eventsFailed ?? 0;
     message.startSeq = object.startSeq ?? 0;
+    message.updateInProgress = object.updateInProgress ?? false;
+    message.updateError = object.updateError ?? "";
     return message;
   },
 };
 
 function createBaseGetModelRequest(): GetModelRequest {
-  return { projection: "", key: "" };
+  return { projection: "", key: "", minSeq: 0 };
 }
 
 export const GetModelRequest: MessageFns<GetModelRequest> = {
@@ -8042,6 +8947,9 @@ export const GetModelRequest: MessageFns<GetModelRequest> = {
     }
     if (message.key !== "") {
       writer.uint32(18).string(message.key);
+    }
+    if (message.minSeq !== 0) {
+      writer.uint32(24).uint64(message.minSeq);
     }
     return writer;
   },
@@ -8075,6 +8983,14 @@ export const GetModelRequest: MessageFns<GetModelRequest> = {
             message.key = reader.string();
             continue;
           }
+          case 3: {
+            if (tag !== 24) {
+              break;
+            }
+
+            message.minSeq = longToNumber(reader.uint64());
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -8091,6 +9007,11 @@ export const GetModelRequest: MessageFns<GetModelRequest> = {
     return {
       projection: isSet(object.projection) ? globalThis.String(object.projection) : "",
       key: isSet(object.key) ? globalThis.String(object.key) : "",
+      minSeq: isSet(object.minSeq)
+        ? globalThis.Number(object.minSeq)
+        : isSet(object.min_seq)
+        ? globalThis.Number(object.min_seq)
+        : 0,
     };
   },
 
@@ -8102,6 +9023,9 @@ export const GetModelRequest: MessageFns<GetModelRequest> = {
     if (message.key !== "") {
       obj.key = message.key;
     }
+    if (message.minSeq !== 0) {
+      obj.minSeq = Math.round(message.minSeq);
+    }
     return obj;
   },
 
@@ -8112,6 +9036,7 @@ export const GetModelRequest: MessageFns<GetModelRequest> = {
     const message = createBaseGetModelRequest();
     message.projection = object.projection ?? "";
     message.key = object.key ?? "";
+    message.minSeq = object.minSeq ?? 0;
     return message;
   },
 };
@@ -8202,7 +9127,7 @@ export const GetModelResponse: MessageFns<GetModelResponse> = {
 };
 
 function createBaseScanModelsRequest(): ScanModelsRequest {
-  return { projection: "", fromKey: "", limit: 0 };
+  return { projection: "", fromKey: "", limit: 0, minSeq: 0 };
 }
 
 export const ScanModelsRequest: MessageFns<ScanModelsRequest> = {
@@ -8215,6 +9140,9 @@ export const ScanModelsRequest: MessageFns<ScanModelsRequest> = {
     }
     if (message.limit !== 0) {
       writer.uint32(24).uint32(message.limit);
+    }
+    if (message.minSeq !== 0) {
+      writer.uint32(32).uint64(message.minSeq);
     }
     return writer;
   },
@@ -8256,6 +9184,14 @@ export const ScanModelsRequest: MessageFns<ScanModelsRequest> = {
             message.limit = reader.uint32();
             continue;
           }
+          case 4: {
+            if (tag !== 32) {
+              break;
+            }
+
+            message.minSeq = longToNumber(reader.uint64());
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -8277,6 +9213,11 @@ export const ScanModelsRequest: MessageFns<ScanModelsRequest> = {
         ? globalThis.String(object.from_key)
         : "",
       limit: isSet(object.limit) ? globalThis.Number(object.limit) : 0,
+      minSeq: isSet(object.minSeq)
+        ? globalThis.Number(object.minSeq)
+        : isSet(object.min_seq)
+        ? globalThis.Number(object.min_seq)
+        : 0,
     };
   },
 
@@ -8291,6 +9232,9 @@ export const ScanModelsRequest: MessageFns<ScanModelsRequest> = {
     if (message.limit !== 0) {
       obj.limit = Math.round(message.limit);
     }
+    if (message.minSeq !== 0) {
+      obj.minSeq = Math.round(message.minSeq);
+    }
     return obj;
   },
 
@@ -8302,6 +9246,7 @@ export const ScanModelsRequest: MessageFns<ScanModelsRequest> = {
     message.projection = object.projection ?? "";
     message.fromKey = object.fromKey ?? "";
     message.limit = object.limit ?? 0;
+    message.minSeq = object.minSeq ?? 0;
     return message;
   },
 };
@@ -8392,7 +9337,7 @@ export const ModelEntry: MessageFns<ModelEntry> = {
 };
 
 function createBaseIndexQueryRequest(): IndexQueryRequest {
-  return { projection: "", index: "", value: "", prefix: false, limit: 0 };
+  return { projection: "", index: "", value: "", prefix: false, limit: 0, minSeq: 0 };
 }
 
 export const IndexQueryRequest: MessageFns<IndexQueryRequest> = {
@@ -8411,6 +9356,9 @@ export const IndexQueryRequest: MessageFns<IndexQueryRequest> = {
     }
     if (message.limit !== 0) {
       writer.uint32(40).uint32(message.limit);
+    }
+    if (message.minSeq !== 0) {
+      writer.uint32(48).uint64(message.minSeq);
     }
     return writer;
   },
@@ -8468,6 +9416,14 @@ export const IndexQueryRequest: MessageFns<IndexQueryRequest> = {
             message.limit = reader.uint32();
             continue;
           }
+          case 6: {
+            if (tag !== 48) {
+              break;
+            }
+
+            message.minSeq = longToNumber(reader.uint64());
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -8487,6 +9443,11 @@ export const IndexQueryRequest: MessageFns<IndexQueryRequest> = {
       value: isSet(object.value) ? globalThis.String(object.value) : "",
       prefix: isSet(object.prefix) ? globalThis.Boolean(object.prefix) : false,
       limit: isSet(object.limit) ? globalThis.Number(object.limit) : 0,
+      minSeq: isSet(object.minSeq)
+        ? globalThis.Number(object.minSeq)
+        : isSet(object.min_seq)
+        ? globalThis.Number(object.min_seq)
+        : 0,
     };
   },
 
@@ -8507,6 +9468,9 @@ export const IndexQueryRequest: MessageFns<IndexQueryRequest> = {
     if (message.limit !== 0) {
       obj.limit = Math.round(message.limit);
     }
+    if (message.minSeq !== 0) {
+      obj.minSeq = Math.round(message.minSeq);
+    }
     return obj;
   },
 
@@ -8520,6 +9484,7 @@ export const IndexQueryRequest: MessageFns<IndexQueryRequest> = {
     message.value = object.value ?? "";
     message.prefix = object.prefix ?? false;
     message.limit = object.limit ?? 0;
+    message.minSeq = object.minSeq ?? 0;
     return message;
   },
 };
@@ -10696,9 +11661,17 @@ export const ReplayDBService = {
     responseDeserialize: (value: Buffer): ProjectionInfo => ProjectionInfo.decode(value),
   },
   /**
-   * Ändert Modul/Filter/Limits einer inaktiven Projektion (None = Feld
+   * Ändert Modul/Filter/Limits einer Projektion (None = Feld
    * unverändert); start_seq ist nicht änderbar — die Position ändert
-   * ResetProjection.
+   * ResetProjection. Blue/Green (M3.7): läuft in JEDEM Zustand als
+   * Hintergrund-Rebuild in einem eigenen Schatten-Namensraum — die
+   * aktive Projektion bleibt lesbar und schreibt weiter; der Server
+   * schaltet atomar um, sobald der Schatten am Log-Head ist (beide
+   * aktuell). Schlägt der Schatten fehl, bleibt die alte Konfiguration
+   * aktiv (update_error meldet den Grund). Während des Updates sind
+   * Start/Stop/Delete/Reset und ein weiteres Update mit
+   * FailedPrecondition abgelehnt; der Stand ist über
+   * ProjectionInfo.update_in_progress/update_error sichtbar.
    */
   updateProjection: {
     path: "/replaydb.ReplayDB/UpdateProjection" as const,
@@ -10953,6 +11926,65 @@ export const ReplayDBService = {
     responseSerialize: (value: RestoreResponse): Buffer => Buffer.from(RestoreResponse.encode(value).finish()),
     responseDeserialize: (value: Buffer): RestoreResponse => RestoreResponse.decode(value),
   },
+  /**
+   * Legt ein Secret an (secret_id leer → neue UUID, version = 1) oder
+   * aktualisiert es (gesetzte secret_id → version + 1, subject muss
+   * übereinstimmen). Antwort: vergebene (secret_id, version) für die
+   * Referenz im folgenden Append (Put-vor-Append, Konzept Abschnitt 5A).
+   */
+  putSecret: {
+    path: "/replaydb.ReplayDB/PutSecret" as const,
+    requestStream: false as const,
+    responseStream: false as const,
+    requestSerialize: (value: PutSecretRequest): Buffer => Buffer.from(PutSecretRequest.encode(value).finish()),
+    requestDeserialize: (value: Buffer): PutSecretRequest => PutSecretRequest.decode(value),
+    responseSerialize: (value: PutSecretResponse): Buffer => Buffer.from(PutSecretResponse.encode(value).finish()),
+    responseDeserialize: (value: Buffer): PutSecretResponse => PutSecretResponse.decode(value),
+  },
+  /**
+   * Löst eine Referenz auf: Klartext nur gegen Authz + Audit-Log.
+   * Unbekannt → NotFound; gelöscht → FailedPrecondition + secret_error
+   * ("erased"). Rolle: writer.
+   */
+  getSecret: {
+    path: "/replaydb.ReplayDB/GetSecret" as const,
+    requestStream: false as const,
+    responseStream: false as const,
+    requestSerialize: (value: GetSecretRequest): Buffer => Buffer.from(GetSecretRequest.encode(value).finish()),
+    requestDeserialize: (value: Buffer): GetSecretRequest => GetSecretRequest.decode(value),
+    responseSerialize: (value: GetSecretResponse): Buffer => Buffer.from(GetSecretResponse.encode(value).finish()),
+    responseDeserialize: (value: Buffer): GetSecretResponse => GetSecretResponse.decode(value),
+  },
+  /**
+   * Löscht eine einzelne Secret-Version (Tombstone im Vault-Log);
+   * Auflösung liefert danach "erased". Der verschlüsselte Wert bleibt
+   * physisch liegen (nur Subject-Erase zerstört den Schlüssel).
+   * Rolle: admin.
+   */
+  eraseSecret: {
+    path: "/replaydb.ReplayDB/EraseSecret" as const,
+    requestStream: false as const,
+    responseStream: false as const,
+    requestSerialize: (value: EraseSecretRequest): Buffer => Buffer.from(EraseSecretRequest.encode(value).finish()),
+    requestDeserialize: (value: Buffer): EraseSecretRequest => EraseSecretRequest.decode(value),
+    responseSerialize: (value: EraseSecretResponse): Buffer => Buffer.from(EraseSecretResponse.encode(value).finish()),
+    responseDeserialize: (value: Buffer): EraseSecretResponse => EraseSecretResponse.decode(value),
+  },
+  /**
+   * Crypto-Shredding (DSGVO Art. 17): zerstört den Subject-Schlüssel —
+   * ALLE Secrets des Subjects werden unlesbar, auch in alten Backups.
+   * Antwort: Anzahl betroffener Secret-Versionen. Rolle: admin.
+   */
+  eraseSubject: {
+    path: "/replaydb.ReplayDB/EraseSubject" as const,
+    requestStream: false as const,
+    responseStream: false as const,
+    requestSerialize: (value: EraseSubjectRequest): Buffer => Buffer.from(EraseSubjectRequest.encode(value).finish()),
+    requestDeserialize: (value: Buffer): EraseSubjectRequest => EraseSubjectRequest.decode(value),
+    responseSerialize: (value: EraseSubjectResponse): Buffer =>
+      Buffer.from(EraseSubjectResponse.encode(value).finish()),
+    responseDeserialize: (value: Buffer): EraseSubjectResponse => EraseSubjectResponse.decode(value),
+  },
 } as const;
 
 export interface ReplayDBServer extends UntypedServiceImplementation {
@@ -11024,9 +12056,17 @@ export interface ReplayDBServer extends UntypedServiceImplementation {
    */
   createProjection: handleUnaryCall<CreateProjectionRequest, ProjectionInfo>;
   /**
-   * Ändert Modul/Filter/Limits einer inaktiven Projektion (None = Feld
+   * Ändert Modul/Filter/Limits einer Projektion (None = Feld
    * unverändert); start_seq ist nicht änderbar — die Position ändert
-   * ResetProjection.
+   * ResetProjection. Blue/Green (M3.7): läuft in JEDEM Zustand als
+   * Hintergrund-Rebuild in einem eigenen Schatten-Namensraum — die
+   * aktive Projektion bleibt lesbar und schreibt weiter; der Server
+   * schaltet atomar um, sobald der Schatten am Log-Head ist (beide
+   * aktuell). Schlägt der Schatten fehl, bleibt die alte Konfiguration
+   * aktiv (update_error meldet den Grund). Während des Updates sind
+   * Start/Stop/Delete/Reset und ein weiteres Update mit
+   * FailedPrecondition abgelehnt; der Stand ist über
+   * ProjectionInfo.update_in_progress/update_error sichtbar.
    */
   updateProjection: handleUnaryCall<UpdateProjectionRequest, ProjectionInfo>;
   /**
@@ -11134,6 +12174,32 @@ export interface ReplayDBServer extends UntypedServiceImplementation {
    * Restore blockiert neue Backup-Sessions. Rolle: admin (M4.4).
    */
   restore: handleClientStreamingCall<RestoreMessage, RestoreResponse>;
+  /**
+   * Legt ein Secret an (secret_id leer → neue UUID, version = 1) oder
+   * aktualisiert es (gesetzte secret_id → version + 1, subject muss
+   * übereinstimmen). Antwort: vergebene (secret_id, version) für die
+   * Referenz im folgenden Append (Put-vor-Append, Konzept Abschnitt 5A).
+   */
+  putSecret: handleUnaryCall<PutSecretRequest, PutSecretResponse>;
+  /**
+   * Löst eine Referenz auf: Klartext nur gegen Authz + Audit-Log.
+   * Unbekannt → NotFound; gelöscht → FailedPrecondition + secret_error
+   * ("erased"). Rolle: writer.
+   */
+  getSecret: handleUnaryCall<GetSecretRequest, GetSecretResponse>;
+  /**
+   * Löscht eine einzelne Secret-Version (Tombstone im Vault-Log);
+   * Auflösung liefert danach "erased". Der verschlüsselte Wert bleibt
+   * physisch liegen (nur Subject-Erase zerstört den Schlüssel).
+   * Rolle: admin.
+   */
+  eraseSecret: handleUnaryCall<EraseSecretRequest, EraseSecretResponse>;
+  /**
+   * Crypto-Shredding (DSGVO Art. 17): zerstört den Subject-Schlüssel —
+   * ALLE Secrets des Subjects werden unlesbar, auch in alten Backups.
+   * Antwort: Anzahl betroffener Secret-Versionen. Rolle: admin.
+   */
+  eraseSubject: handleUnaryCall<EraseSubjectRequest, EraseSubjectResponse>;
 }
 
 export interface ReplayDBClient extends Client {
@@ -11371,9 +12437,17 @@ export interface ReplayDBClient extends Client {
     callback: (error: ServiceError | null, response: ProjectionInfo) => void,
   ): ClientUnaryCall;
   /**
-   * Ändert Modul/Filter/Limits einer inaktiven Projektion (None = Feld
+   * Ändert Modul/Filter/Limits einer Projektion (None = Feld
    * unverändert); start_seq ist nicht änderbar — die Position ändert
-   * ResetProjection.
+   * ResetProjection. Blue/Green (M3.7): läuft in JEDEM Zustand als
+   * Hintergrund-Rebuild in einem eigenen Schatten-Namensraum — die
+   * aktive Projektion bleibt lesbar und schreibt weiter; der Server
+   * schaltet atomar um, sobald der Schatten am Log-Head ist (beide
+   * aktuell). Schlägt der Schatten fehl, bleibt die alte Konfiguration
+   * aktiv (update_error meldet den Grund). Während des Updates sind
+   * Start/Stop/Delete/Reset und ein weiteres Update mit
+   * FailedPrecondition abgelehnt; der Stand ist über
+   * ProjectionInfo.update_in_progress/update_error sichtbar.
    */
   updateProjection(
     request: UpdateProjectionRequest,
@@ -11693,6 +12767,88 @@ export interface ReplayDBClient extends Client {
     options: Partial<CallOptions>,
     callback: (error: ServiceError | null, response: RestoreResponse) => void,
   ): ClientWritableStream<RestoreMessage>;
+  /**
+   * Legt ein Secret an (secret_id leer → neue UUID, version = 1) oder
+   * aktualisiert es (gesetzte secret_id → version + 1, subject muss
+   * übereinstimmen). Antwort: vergebene (secret_id, version) für die
+   * Referenz im folgenden Append (Put-vor-Append, Konzept Abschnitt 5A).
+   */
+  putSecret(
+    request: PutSecretRequest,
+    callback: (error: ServiceError | null, response: PutSecretResponse) => void,
+  ): ClientUnaryCall;
+  putSecret(
+    request: PutSecretRequest,
+    metadata: Metadata,
+    callback: (error: ServiceError | null, response: PutSecretResponse) => void,
+  ): ClientUnaryCall;
+  putSecret(
+    request: PutSecretRequest,
+    metadata: Metadata,
+    options: Partial<CallOptions>,
+    callback: (error: ServiceError | null, response: PutSecretResponse) => void,
+  ): ClientUnaryCall;
+  /**
+   * Löst eine Referenz auf: Klartext nur gegen Authz + Audit-Log.
+   * Unbekannt → NotFound; gelöscht → FailedPrecondition + secret_error
+   * ("erased"). Rolle: writer.
+   */
+  getSecret(
+    request: GetSecretRequest,
+    callback: (error: ServiceError | null, response: GetSecretResponse) => void,
+  ): ClientUnaryCall;
+  getSecret(
+    request: GetSecretRequest,
+    metadata: Metadata,
+    callback: (error: ServiceError | null, response: GetSecretResponse) => void,
+  ): ClientUnaryCall;
+  getSecret(
+    request: GetSecretRequest,
+    metadata: Metadata,
+    options: Partial<CallOptions>,
+    callback: (error: ServiceError | null, response: GetSecretResponse) => void,
+  ): ClientUnaryCall;
+  /**
+   * Löscht eine einzelne Secret-Version (Tombstone im Vault-Log);
+   * Auflösung liefert danach "erased". Der verschlüsselte Wert bleibt
+   * physisch liegen (nur Subject-Erase zerstört den Schlüssel).
+   * Rolle: admin.
+   */
+  eraseSecret(
+    request: EraseSecretRequest,
+    callback: (error: ServiceError | null, response: EraseSecretResponse) => void,
+  ): ClientUnaryCall;
+  eraseSecret(
+    request: EraseSecretRequest,
+    metadata: Metadata,
+    callback: (error: ServiceError | null, response: EraseSecretResponse) => void,
+  ): ClientUnaryCall;
+  eraseSecret(
+    request: EraseSecretRequest,
+    metadata: Metadata,
+    options: Partial<CallOptions>,
+    callback: (error: ServiceError | null, response: EraseSecretResponse) => void,
+  ): ClientUnaryCall;
+  /**
+   * Crypto-Shredding (DSGVO Art. 17): zerstört den Subject-Schlüssel —
+   * ALLE Secrets des Subjects werden unlesbar, auch in alten Backups.
+   * Antwort: Anzahl betroffener Secret-Versionen. Rolle: admin.
+   */
+  eraseSubject(
+    request: EraseSubjectRequest,
+    callback: (error: ServiceError | null, response: EraseSubjectResponse) => void,
+  ): ClientUnaryCall;
+  eraseSubject(
+    request: EraseSubjectRequest,
+    metadata: Metadata,
+    callback: (error: ServiceError | null, response: EraseSubjectResponse) => void,
+  ): ClientUnaryCall;
+  eraseSubject(
+    request: EraseSubjectRequest,
+    metadata: Metadata,
+    options: Partial<CallOptions>,
+    callback: (error: ServiceError | null, response: EraseSubjectResponse) => void,
+  ): ClientUnaryCall;
 }
 
 export const ReplayDBClient = makeGenericClientConstructor(ReplayDBService, "replaydb.ReplayDB") as unknown as {
